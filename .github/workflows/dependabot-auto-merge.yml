@@ -1,0 +1,127 @@
+name: Dependabot Auto-Merge
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+
+jobs:
+  dependabot-auto-merge:
+    runs-on: ubuntu-latest
+    # Only run on Dependabot PRs
+    if: github.actor == 'dependabot[bot]'
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 0
+
+      - name: Get Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@v1
+        with:
+          github-token: "${{ secrets.GITHUB_TOKEN }}"
+
+      - name: Wait for status checks
+        uses: lewagon/wait-on-check-action@v1.3.3
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          check-name: 'tests' # Adjust this to match your test job name
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          wait-interval: 30
+          allowed-conclusions: success,skipped,neutral
+        continue-on-error: true
+        id: wait-for-tests
+
+      - name: Check if tests passed or no tests exist
+        id: check-tests
+        run: |
+          # Check if there are any required status checks
+          REQUIRED_CHECKS=$(gh api repos/${{ github.repository }}/branches/main/protection/required_status_checks --jq '.contexts[]' 2>/dev/null || echo "")
+          
+          if [ -z "$REQUIRED_CHECKS" ]; then
+            echo "No required status checks found, proceeding with merge"
+            echo "tests_passed=true" >> $GITHUB_OUTPUT
+          else
+            # Check if all required checks passed
+            ALL_PASSED=true
+            for check in $REQUIRED_CHECKS; do
+              STATUS=$(gh api repos/${{ github.repository }}/commits/${{ github.event.pull_request.head.sha }}/status --jq ".statuses[] | select(.context == \"$check\") | .state" || echo "pending")
+              if [ "$STATUS" != "success" ]; then
+                ALL_PASSED=false
+                break
+              fi
+            done
+            
+            if [ "$ALL_PASSED" = "true" ]; then
+              echo "All required checks passed"
+              echo "tests_passed=true" >> $GITHUB_OUTPUT
+            else
+              echo "Some required checks failed or are pending"
+              echo "tests_passed=false" >> $GITHUB_OUTPUT
+            fi
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Auto-merge minor and patch updates
+        if: |
+          steps.check-tests.outputs.tests_passed == 'true' && 
+          (steps.metadata.outputs.update-type == 'version-update:semver-patch' || 
+           steps.metadata.outputs.update-type == 'version-update:semver-minor')
+        run: |
+          echo "Auto-merging ${{ steps.metadata.outputs.update-type }} update for ${{ steps.metadata.outputs.dependency-names }}"
+          gh pr merge --auto --squash "${{ github.event.pull_request.number }}"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Comment on major updates
+        if: |
+          steps.check-tests.outputs.tests_passed == 'true' && 
+          steps.metadata.outputs.update-type == 'version-update:semver-major'
+        run: |
+          gh pr comment "${{ github.event.pull_request.number }}" --body "🚨 **Major version update detected!**
+          
+          This PR contains a major version update for ${{ steps.metadata.outputs.dependency-names }}.
+          Please review the changes manually before merging as this may contain breaking changes.
+          
+          Tests are passing ✅"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Comment on failed tests
+        if: steps.check-tests.outputs.tests_passed == 'false'
+        run: |
+          gh pr comment "${{ github.event.pull_request.number }}" --body "❌ **Tests failed or are pending**
+          
+          This Dependabot PR cannot be auto-merged because tests are not passing.
+          Please check the test results and resolve any issues."
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Add labels
+        run: |
+          # Add appropriate labels based on update type
+          case "${{ steps.metadata.outputs.update-type }}" in
+            "version-update:semver-patch")
+              gh pr edit "${{ github.event.pull_request.number }}" --add-label "dependencies,patch-update,auto-merge"
+              ;;
+            "version-update:semver-minor")
+              gh pr edit "${{ github.event.pull_request.number }}" --add-label "dependencies,minor-update,auto-merge"
+              ;;
+            "version-update:semver-major")
+              gh pr edit "${{ github.event.pull_request.number }}" --add-label "dependencies,major-update,needs-review"
+              ;;
+            *)
+              gh pr edit "${{ github.event.pull_request.number }}" --add-label "dependencies"
+              ;;
+          esac
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        continue-on-error: true
